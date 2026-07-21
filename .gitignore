@@ -1,0 +1,54 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+
+# uv
+.uv/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+
+# Env / secrets
+.env
+.env.local
+*.secret
+
+# Test / coverage
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Runtime artifacts
+outputs/
+*.mp4
+*.mp3
+*.wav
+!tests/fixtures/*
+
+# OpenCode / Agent artifacts
+.omo/
+
+# Node (web frontend)
+web/node_modules/
+web/.next/
+web/out/
+web/.env*
+web/*.tsbuildinfo
+web/next-env.d.ts
