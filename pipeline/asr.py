@@ -77,7 +77,7 @@ class ASRTranscriber:
 
     async def _call_asr_api(self, audio_path: str) -> str:
         """Call SiliconFlow audio/transcriptions API and return recognized text."""
-        url = f"{self.base_url}/v1/audio/transcriptions"
+        url = f"{self.base_url}/audio/transcriptions"
 
         async with httpx.AsyncClient(timeout=120.0) as client:
             with open(audio_path, "rb") as f:
