@@ -117,10 +117,16 @@ class PipelineOrchestrator:
             # Stage 5: TTS
             t0 = time.time()
             _status(TaskStatus.SYNTHESIZING)
+            effective_use_clone = use_clone
+            if use_clone and (not ref_path or not ref_text):
+                logger.warning("[%s] Clone mode requested but reference is empty "
+                               "(ref_path=%s, ref_text len=%d), falling back to preset",
+                               task_id, bool(ref_path), len(ref_text or ""))
+                effective_use_clone = False
             logger.info("[%s] Stage 5: TTS (mode=%s)...", task_id,
-                        "clone" if use_clone else "preset")
+                        "clone" if effective_use_clone else "preset")
             audio_segments = await self.tts.synthesize_batch(
-                segments, ref_path, ref_text, use_clone=use_clone
+                segments, ref_path, ref_text, use_clone=effective_use_clone
             )
             timings["tts"] = time.time() - t0
             logger.info("[%s] TTS done in %.1fs", task_id, timings["tts"])
