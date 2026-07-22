@@ -36,17 +36,35 @@ class VideoFetcher:
         video_path = task_dir / "source.mp4"
         audio_path = task_dir / "audio_16k.wav"
 
-        # Download video with yt-dlp
         ydl_opts = {
             "format": "best[ext=mp4]/best",
             "outtmpl": str(video_path),
             "quiet": True,
             "no_warnings": True,
+            "retries": 10,
+            "fragment_retries": 10,
+            "extractor_retries": 5,
+            "http_chunk_size": 10485760,
+            "legacy_server_connect": True,
+            "no_check_certificates": True,
+            "socket_timeout": 30,
         }
 
         logger.info("Fetching video from %s", url)
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([url])
+        max_attempts = 3
+        for attempt in range(1, max_attempts + 1):
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    ydl.download([url])
+                break
+            except Exception as e:
+                if attempt < max_attempts:
+                    logger.warning("Download attempt %d/%d failed: %s. Retrying...",
+                                   attempt, max_attempts, e)
+                    import time
+                    time.sleep(3 * attempt)
+                else:
+                    raise
 
         # yt-dlp may produce a different extension if mp4 not available
         # Find the actual downloaded file
