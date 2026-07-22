@@ -164,7 +164,7 @@ class VideoComposer:
         m = int((seconds % 3600) // 60)
         s = int(seconds % 60)
         cs = int((seconds % 1) * 100)
-        return f"{h}:{m:01d}:{s:02d}.{cs:02d}"
+        return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
     @staticmethod
     def _ass_escape(text: str) -> str:

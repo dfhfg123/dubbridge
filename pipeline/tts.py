@@ -134,7 +134,7 @@ class CosyVoiceTTS:
         total = len(segments)
 
         for i, seg in enumerate(segments):
-            if not seg.text_zh:
+            if not seg.text_zh or not seg.text_zh.strip():
                 logger.warning("Segment %d has no Chinese text, skipping TTS", seg.idx)
                 audio_segments.append(b"")
                 continue

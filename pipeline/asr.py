@@ -185,10 +185,32 @@ class ASRTranscriber:
         return result
 
     @staticmethod
-    def _split_sentences(text: str) -> list[str]:
-        """Split text into sentences at sentence-ending punctuation."""
-        parts = re.split(r'(?<=[.!?])\s+', text.strip())
-        return [p.strip() for p in parts if p.strip()]
+    def _split_sentences(text: str, target_count: int = 0) -> list[str]:
+        """Split text into sentences at sentence-ending punctuation.
+
+        If the text has no sentence-ending punctuation (common with
+        SenseVoiceSmall which may not add punctuation), split by commas
+        or by a fixed word count to avoid one giant segment.
+        """
+        text = text.strip()
+        if not text:
+            return []
+
+        parts = re.split(r'(?<=[.!?])\s+', text)
+        parts = [p.strip() for p in parts if p.strip()]
+
+        if len(parts) <= 1:
+            parts = re.split(r'(?<=[,;])\s+', text)
+            parts = [p.strip() for p in parts if p.strip()]
+
+        if len(parts) <= 1:
+            words = text.split()
+            chunk_size = 15
+            parts = []
+            for i in range(0, len(words), chunk_size):
+                parts.append(" ".join(words[i:i + chunk_size]))
+
+        return parts if parts else [text]
 
     async def extract_reference_audio(
         self, audio_path: str, segments: list[Segment]

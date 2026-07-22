@@ -100,6 +100,12 @@ class PipelineOrchestrator:
             timings["asr"] = time.time() - t0
             logger.info("[%s] ASR done: %d raw segments in %.1fs",
                         task_id, len(raw_segments), timings["asr"])
+            if raw_segments:
+                for s in raw_segments[:5]:
+                    logger.info("[%s]   seg %d: [%.1f-%.1f] '%.80s'",
+                                task_id, s.idx, s.start, s.end, s.text_en)
+                if len(raw_segments) > 5:
+                    logger.info("[%s]   ... and %d more segments", task_id, len(raw_segments) - 5)
 
             # Stage 2b: Reference + Merge
             ref_path, ref_text = await self.asr.extract_reference_audio(audio_path, raw_segments)
