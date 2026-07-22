@@ -133,7 +133,6 @@ class ASRTranscriber:
             audio,
             min_silence_len=MIN_SILENCE_LEN_MS,
             silence_thresh=SILENCE_THRESH_DBFS,
-            keep_silence=KEEP_SILENCE_MS,
         )
 
         if len(nonsilent) <= 2 and len(audio) > 10000:
@@ -141,7 +140,6 @@ class ASRTranscriber:
                 audio,
                 min_silence_len=MIN_SILENCE_LEN_MS_RELAXED,
                 silence_thresh=SILENCE_THRESH_DBFS_RELAXED,
-                keep_silence=KEEP_SILENCE_MS,
             )
 
         if not nonsilent:
