@@ -95,10 +95,7 @@ class DeepSeekTranslator:
 
             except Exception as e:
                 logger.error("Translation failed for segment %d: %s", seg.idx, e)
-                if seg.text_en and len(seg.text_en) > 200:
-                    seg.text_zh = seg.text_en[:200]
-                else:
-                    seg.text_zh = seg.text_en or "翻译失败"
+                seg.text_zh = None
 
         logger.info("Translation complete: %d/%d in target range (±%d%%)",
                      in_range_count, len(segments), int(LENGTH_TOLERANCE * 100))

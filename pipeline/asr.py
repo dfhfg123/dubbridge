@@ -1,35 +1,36 @@
 """Stage 2: Speech-to-text transcription via SiliconFlow SenseVoiceSmall API.
 
-Uses the SiliconFlow /audio/transcriptions endpoint for high-accuracy
-text recognition, then derives segment timestamps from local silence
-detection with pydub. The API only returns plain text (no timestamps),
-so we split the audio on silence boundaries and align the recognized
-text to those segments.
+Splits audio into segments using silence detection, then calls the ASR
+API for each segment individually. This guarantees correct text-to-timing
+alignment since each segment's text comes from the audio in that exact
+time range.
 """
 
 from __future__ import annotations
 
 import logging
-import re
 import subprocess
+import tempfile
 from pathlib import Path
 
 import httpx
 from pydub import AudioSegment
 from pydub.silence import detect_nonsilent
 
-from core.models import Segment, SegmentWord
+from core.models import Segment
 
 logger = logging.getLogger(__name__)
 
-MIN_SILENCE_LEN_MS = 500
+MIN_SILENCE_LEN_MS = 400
 SILENCE_THRESH_DBFS = -40
-MIN_SILENCE_LEN_MS_RELAXED = 300
-SILENCE_THRESH_DBFS_RELAXED = -36
+MIN_SILENCE_LEN_MS_RELAXED = 250
+SILENCE_THRESH_DBFS_RELAXED = -35
+MIN_SEGMENT_MS = 2000
+MAX_SEGMENT_MS = 30000
 
 
 class ASRTranscriber:
-    """Transcribes audio using SiliconFlow SenseVoiceSmall API + local segmentation."""
+    """Transcribes audio using per-segment SiliconFlow SenseVoiceSmall API calls."""
 
     def __init__(
         self,
@@ -42,44 +43,8 @@ class ASRTranscriber:
         self.model = model
 
     async def transcribe(self, audio_path: str) -> list[Segment]:
-        """Transcribe audio file into segments with timestamps."""
-        logger.info("Calling SiliconFlow ASR API (model=%s)...", self.model)
-        full_text = await self._call_asr_api(audio_path)
-        logger.info("ASR API returned %d characters", len(full_text))
-
-        if not full_text.strip():
-            logger.warning("ASR returned empty text, returning empty segments")
-            return []
-
-        logger.info("Detecting silence boundaries in %s", audio_path)
-        chunks = self._silence_segments(audio_path)
-        logger.info("Detected %d non-silent ranges via silence", len(chunks))
-
-        segments = self._align_text_to_chunks(full_text, chunks)
-        logger.info("Aligned text into %d segments (%.1f seconds)",
-                     len(segments), segments[-1].end if segments else 0)
-
-        return segments
-
-    async def _call_asr_api(self, audio_path: str) -> str:
-        """Call SiliconFlow audio/transcriptions API and return recognized text."""
-        url = f"{self.base_url}/audio/transcriptions"
-
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            with open(audio_path, "rb") as f:
-                response = await client.post(
-                    url,
-                    files={"file": ("audio.wav", f, "audio/wav")},
-                    data={"model": self.model},
-                    headers={"Authorization": f"Bearer {self.api_key}"},
-                )
-            response.raise_for_status()
-            result = response.json()
-
-        return result.get("text", "").strip()
-
-    def _silence_segments(self, audio_path: str) -> list[tuple[float, float]]:
-        """Detect non-silent ranges and return (start_sec, end_sec) tuples."""
+        """Transcribe audio by splitting on silence and calling ASR per segment."""
+        logger.info("Loading audio for silence detection: %s", audio_path)
         audio = AudioSegment.from_wav(audio_path)
 
         nonsilent = detect_nonsilent(
@@ -97,120 +62,99 @@ class ASRTranscriber:
             )
 
         if not nonsilent:
-            logger.warning("Silence detection yielded 0 ranges, using entire audio")
-            duration_sec = len(audio) / 1000.0
-            return [(0.0, round(duration_sec, 3))]
+            logger.warning("No non-silent ranges detected, treating entire audio as one segment")
+            nonsilent = [[0, len(audio)]]
 
-        return [
-            (round(start_ms / 1000.0, 3), round(end_ms / 1000.0, 3))
-            for start_ms, end_ms in nonsilent
-        ]
+        segments_raw = self._merge_small_segments(nonsilent)
+        logger.info("Prepared %d audio segments for ASR (%.1fs total)",
+                     len(segments_raw), sum(e - s for s, e in segments_raw) / 1000.0)
 
-    def _align_text_to_chunks(
-        self, full_text: str, chunks: list[tuple[float, float]]
-    ) -> list[Segment]:
-        """Align recognized text to audio chunks.
+        segments: list[Segment] = []
+        for idx, (start_ms, end_ms) in enumerate(segments_raw):
+            chunk = audio[start_ms:end_ms]
+            text = await self._transcribe_chunk(chunk, idx)
 
-        Guarantees every returned Segment has non-empty text_en.
-        """
-        sentences = self._split_sentences(full_text)
+            if not text or not text.strip():
+                logger.info("Segment %d: empty text, skipping", idx)
+                continue
 
-        if not sentences or not chunks:
-            if chunks:
-                return [Segment(idx=0, start=chunks[0][0], end=chunks[-1][1],
-                                text_en=full_text)]
+            seg = Segment(
+                idx=len(segments),
+                start=round(start_ms / 1000.0, 3),
+                end=round(end_ms / 1000.0, 3),
+                text_en=text.strip(),
+            )
+            segments.append(seg)
+            logger.info("Segment %d: [%.1f-%.1fs] '%.80s'",
+                        seg.idx, seg.start, seg.end, seg.text_en)
+
+        logger.info("ASR complete: %d segments with text", len(segments))
+        return segments
+
+    async def _transcribe_chunk(self, chunk: AudioSegment, idx: int) -> str:
+        """Call SiliconFlow ASR API for a single audio chunk."""
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+            chunk.export(f.name, format="wav")
+            chunk_path = f.name
+
+        try:
+            url = f"{self.base_url}/audio/transcriptions"
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                with open(chunk_path, "rb") as audio_file:
+                    response = await client.post(
+                        url,
+                        files={"file": ("chunk.wav", audio_file, "audio/wav")},
+                        data={"model": self.model},
+                        headers={"Authorization": f"Bearer {self.api_key}"},
+                    )
+                response.raise_for_status()
+                result = response.json()
+                return result.get("text", "").strip()
+        except Exception as e:
+            logger.error("ASR API failed for chunk %d: %s", idx, e)
+            return ""
+        finally:
+            Path(chunk_path).unlink(missing_ok=True)
+
+    @staticmethod
+    def _merge_small_segments(
+        ranges: list[list[int]],
+    ) -> list[tuple[int, int]]:
+        """Merge adjacent small segments and split overly long ones."""
+        if not ranges:
             return []
 
-        if len(chunks) > len(sentences):
-            chunks = self._merge_chunks(chunks, len(sentences))
+        merged: list[tuple[int, int]] = []
+        current_start, current_end = ranges[0][0], ranges[0][1]
 
-        if len(sentences) == len(chunks):
-            return [
-                Segment(idx=i, start=chunks[i][0], end=chunks[i][1], text_en=sentences[i])
-                for i in range(len(sentences))
-            ]
+        for start, end in ranges[1:]:
+            gap = start - current_end
+            current_duration = current_end - current_start
 
-        return self._distribute_sentences(sentences, chunks)
-
-    @staticmethod
-    def _merge_chunks(
-        chunks: list[tuple[float, float]], target_count: int
-    ) -> list[tuple[float, float]]:
-        """Merge adjacent chunks down to target_count by grouping."""
-        if target_count >= len(chunks):
-            return chunks
-
-        result: list[tuple[float, float]] = []
-        per_group = len(chunks) / target_count
-
-        for i in range(target_count):
-            start_idx = int(i * per_group)
-            end_idx = int((i + 1) * per_group) if i < target_count - 1 else len(chunks)
-            result.append((chunks[start_idx][0], chunks[end_idx - 1][1]))
-
-        return result
-
-    @staticmethod
-    def _distribute_sentences(
-        sentences: list[str], chunks: list[tuple[float, float]]
-    ) -> list[Segment]:
-        """Distribute sentences across chunks proportionally by duration.
-
-        Precondition: len(sentences) >= len(chunks).
-        Every chunk gets at least one sentence.
-        """
-        total_duration = sum(end - start for start, end in chunks)
-        result: list[Segment] = []
-        sent_idx = 0
-
-        for i, (start, end) in enumerate(chunks):
-            chunk_dur = end - start
-            proportion = chunk_dur / total_duration if total_duration > 0 else 1.0 / len(chunks)
-
-            if i == len(chunks) - 1:
-                assigned = sentences[sent_idx:]
-                count = len(assigned)
+            if current_duration < MIN_SEGMENT_MS and gap < 2000:
+                current_end = end
+            elif gap < 1000 and current_duration + (end - current_start) < MAX_SEGMENT_MS:
+                current_end = end
             else:
-                count = max(1, round(len(sentences) * proportion))
-                count = min(count, len(sentences) - sent_idx - (len(chunks) - i - 1))
-                count = max(1, count)
-                assigned = sentences[sent_idx:sent_idx + count]
+                merged.append((current_start, current_end))
+                current_start, current_end = start, end
 
-            result.append(Segment(
-                idx=i, start=start, end=end,
-                text_en=" ".join(assigned),
-            ))
-            sent_idx += count
+        merged.append((current_start, current_end))
 
-        return result
+        split: list[tuple[int, int]] = []
+        for start, end in merged:
+            duration = end - start
+            if duration > MAX_SEGMENT_MS:
+                num_parts = int(duration / MAX_SEGMENT_MS) + 1
+                part_dur = duration / num_parts
+                for i in range(num_parts):
+                    p_start = int(start + i * part_dur)
+                    p_end = int(start + (i + 1) * part_dur) if i < num_parts - 1 else end
+                    split.append((p_start, p_end))
+            else:
+                split.append((start, end))
 
-    @staticmethod
-    def _split_sentences(text: str, target_count: int = 0) -> list[str]:
-        """Split text into sentences at sentence-ending punctuation.
-
-        If the text has no sentence-ending punctuation (common with
-        SenseVoiceSmall which may not add punctuation), split by commas
-        or by a fixed word count to avoid one giant segment.
-        """
-        text = text.strip()
-        if not text:
-            return []
-
-        parts = re.split(r'(?<=[.!?])\s+', text)
-        parts = [p.strip() for p in parts if p.strip()]
-
-        if len(parts) <= 1:
-            parts = re.split(r'(?<=[,;])\s+', text)
-            parts = [p.strip() for p in parts if p.strip()]
-
-        if len(parts) <= 1:
-            words = text.split()
-            chunk_size = 15
-            parts = []
-            for i in range(0, len(words), chunk_size):
-                parts.append(" ".join(words[i:i + chunk_size]))
-
-        return parts if parts else [text]
+        return split
 
     async def extract_reference_audio(
         self, audio_path: str, segments: list[Segment]
