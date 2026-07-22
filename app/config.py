@@ -21,13 +21,9 @@ class Settings(BaseSettings):
     siliconflow_base_url: str = "https://api.siliconflow.cn/v1"
 
     # Models
+    asr_model: str = "FunAudioLLM/SenseVoiceSmall"
     translation_model: str = "deepseek-ai/DeepSeek-V4-Flash"
     tts_model: str = "FunAudioLLM/CosyVoice2-0.5B"
-
-    # ASR
-    whisper_model: str = "large-v3"
-    whisper_device: str = "cpu"  # Mac M-series: cpu with int8 quantization
-    whisper_compute_type: str = "int8"  # int8 for CPU, float16 for GPU
 
     # Output
     output_dir: Path = Path("./outputs")

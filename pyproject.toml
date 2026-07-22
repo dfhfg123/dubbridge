@@ -4,8 +4,6 @@ version = "0.1.0"
 description = "AI-powered video dubbing pipeline for educational content"
 requires-python = ">=3.12"
 dependencies = [
-    # ASR
-    "faster-whisper>=1.1.0",
     # Translation & TTS (OpenAI-compat client for SiliconFlow)
     "openai>=1.50.0",
     # Audio processing
@@ -21,7 +19,7 @@ dependencies = [
     "pydantic>=2.9.0",
     "pydantic-settings>=2.5.0",
     "python-dotenv>=1.0.1",
-    # HTTP
+    # HTTP (used for ASR API calls)
     "httpx>=0.27.0",
 ]
 

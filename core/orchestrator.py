@@ -32,9 +32,9 @@ class PipelineOrchestrator:
         self.settings = settings
         self.fetcher = VideoFetcher(settings.output_dir)
         self.asr = ASRTranscriber(
-            model_size=settings.whisper_model,
-            device=settings.whisper_device,
-            compute_type=settings.whisper_compute_type,
+            api_key=settings.siliconflow_api_key,
+            base_url=settings.siliconflow_base_url,
+            model=settings.asr_model,
         )
         self.translator = DeepSeekTranslator(
             api_key=settings.siliconflow_api_key,

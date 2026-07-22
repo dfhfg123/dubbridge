@@ -1,46 +1,49 @@
-"""Stage 2: Speech-to-text transcription with faster-whisper.
+"""Stage 2: Speech-to-text transcription via SiliconFlow SenseVoiceSmall API.
 
-M0: Uses faster-whisper large-v3 with segment-level timestamps.
-M1: Will add WhisperX for word-level alignment (<100ms precision).
+Uses the SiliconFlow /v1/audio/transcriptions endpoint for high-accuracy
+text recognition, then derives segment timestamps from local silence
+detection with pydub. The API only returns plain text (no timestamps),
+so we split the audio on silence boundaries and align the recognized
+text to those segments.
 """
 
 from __future__ import annotations
 
 import logging
+import re
+import subprocess
+from pathlib import Path
 
-from faster_whisper import WhisperModel
-from tqdm import tqdm
+import httpx
+from pydub import AudioSegment
+from pydub.silence import split_on_silence
 
 from core.models import Segment, SegmentWord
 
 logger = logging.getLogger(__name__)
 
+# Silence segmentation defaults
+MIN_SILENCE_LEN_MS = 500
+SILENCE_THRESH_DBFS = -40
+KEEP_SILENCE_MS = 200
+
+# Fallback: if silence detection yields too few chunks, retry with relaxed params
+MIN_SILENCE_LEN_MS_RELAXED = 300
+SILENCE_THRESH_DBFS_RELAXED = -36
+
 
 class ASRTranscriber:
-    """Transcribes audio into timed segments using faster-whisper."""
+    """Transcribes audio using SiliconFlow SenseVoiceSmall API + local segmentation."""
 
     def __init__(
         self,
-        model_size: str = "large-v3",
-        device: str = "cpu",
-        compute_type: str = "int8",
+        api_key: str,
+        base_url: str,
+        model: str = "FunAudioLLM/SenseVoiceSmall",
     ):
-        self.model_size = model_size
-        self.device = device
-        self.compute_type = compute_type
-        self._model: WhisperModel | None = None
-
-    def _get_model(self) -> WhisperModel:
-        """Lazy-load the whisper model (first call downloads weights)."""
-        if self._model is None:
-            logger.info("Loading whisper model '%s' (device=%s, compute=%s)",
-                        self.model_size, self.device, self.compute_type)
-            self._model = WhisperModel(
-                self.model_size,
-                device=self.device,
-                compute_type=self.compute_type,
-            )
-        return self._model
+        self.api_key = api_key
+        self.base_url = base_url.rstrip("/")
+        self.model = model
 
     async def transcribe(self, audio_path: str) -> list[Segment]:
         """Transcribe audio file into segments with timestamps.
@@ -51,43 +54,225 @@ class ASRTranscriber:
         Returns:
             List of Segment objects with English text and timing.
         """
-        model = self._get_model()
+        # Step 1: Call SiliconFlow ASR API for full text
+        logger.info("Calling SiliconFlow ASR API (model=%s)...", self.model)
+        full_text = await self._call_asr_api(audio_path)
+        logger.info("ASR API returned %d characters", len(full_text))
 
-        logger.info("Transcribing %s", audio_path)
-        # beam_size=5 gives good accuracy; VAD filter removes silence
-        segments_gen, info = model.transcribe(
-            audio_path,
-            beam_size=5,
-            vad_filter=True,
-            vad_parameters=dict(min_silence_duration_ms=500),
-            word_timestamps=True,
-        )
+        if not full_text.strip():
+            logger.warning("ASR returned empty text, returning empty segments")
+            return []
 
-        logger.info("Detected language: %s (%.1f%% probability)",
-                     info.language, info.language_probability * 100)
+        # Step 2: Local silence segmentation for timestamps
+        logger.info("Detecting silence boundaries in %s", audio_path)
+        chunks = self._silence_segments(audio_path)
+        logger.info("Detected %d audio chunks via silence", len(chunks))
 
-        segments: list[Segment] = []
-        for idx, seg in enumerate(segments_gen):
-            words = []
-            if seg.words:
-                words = [
-                    SegmentWord(word=w.word, start=w.start, end=w.end)
-                    for w in seg.words
-                ]
-
-            segment = Segment(
-                idx=idx,
-                start=round(seg.start, 3),
-                end=round(seg.end, 3),
-                text_en=seg.text.strip(),
-                words=words,
-            )
-            segments.append(segment)
-
-        logger.info("Transcription complete: %d segments, %.1f seconds",
+        # Step 3: Align text to segments
+        segments = self._align_text_to_chunks(full_text, chunks)
+        logger.info("Aligned text into %d segments (%.1f seconds)",
                      len(segments), segments[-1].end if segments else 0)
 
         return segments
+
+    async def _call_asr_api(self, audio_path: str) -> str:
+        """Call SiliconFlow audio/transcriptions API and return recognized text."""
+        url = f"{self.base_url}/v1/audio/transcriptions"
+
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            with open(audio_path, "rb") as f:
+                response = await client.post(
+                    url,
+                    files={"file": ("audio.wav", f, "audio/wav")},
+                    data={"model": self.model},
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                )
+            response.raise_for_status()
+            result = response.json()
+
+        return result.get("text", "").strip()
+
+    def _silence_segments(self, audio_path: str) -> list[tuple[float, float]]:
+        """Detect silence-based chunk boundaries and return (start, end) tuples in seconds."""
+        audio = AudioSegment.from_wav(audio_path)
+
+        chunks = split_on_silence(
+            audio,
+            min_silence_len=MIN_SILENCE_LEN_MS,
+            silence_thresh=SILENCE_THRESH_DBFS,
+            keep_silence=KEEP_SILENCE_MS,
+        )
+
+        # If too few chunks (e.g. continuous speech), retry with relaxed params
+        if len(chunks) <= 2 and len(audio) > 10000:
+            logger.info("Only %d chunks detected, retrying with relaxed silence params", len(chunks))
+            chunks = split_on_silence(
+                audio,
+                min_silence_len=MIN_SILENCE_LEN_MS_RELAXED,
+                silence_thresh=SILENCE_THRESH_DBFS_RELAXED,
+                keep_silence=KEEP_SILENCE_MS,
+            )
+
+        # If still too few or empty, treat entire audio as one chunk
+        if not chunks:
+            logger.warning("Silence detection yielded 0 chunks, using entire audio as one segment")
+            duration_sec = len(audio) / 1000.0
+            return [(0.0, round(duration_sec, 3))]
+
+        # Convert chunk offsets to (start_sec, end_sec) tuples
+        # split_on_silence returns non-silent chunks; we compute their
+        # absolute positions by tracking cumulative silence + chunk durations.
+        segments: list[tuple[float, float]] = []
+
+        # We need to reconstruct positions. split_on_silence doesn't give us
+        # absolute positions, so we detect silence regions ourselves.
+        # Alternative: use pydub's detect_nonsilent which gives absolute boundaries.
+        from pydub.silence import detect_nonsilent
+
+        nonsilent = detect_nonsilent(
+            audio,
+            min_silence_len=MIN_SILENCE_LEN_MS,
+            silence_thresh=SILENCE_THRESH_DBFS,
+            keep_silence=KEEP_SILENCE_MS,
+        )
+
+        if len(nonsilent) <= 2 and len(audio) > 10000:
+            nonsilent = detect_nonsilent(
+                audio,
+                min_silence_len=MIN_SILENCE_LEN_MS_RELAXED,
+                silence_thresh=SILENCE_THRESH_DBFS_RELAXED,
+                keep_silence=KEEP_SILENCE_MS,
+            )
+
+        if not nonsilent:
+            duration_sec = len(audio) / 1000.0
+            return [(0.0, round(duration_sec, 3))]
+
+        for start_ms, end_ms in nonsilent:
+            segments.append((round(start_ms / 1000.0, 3), round(end_ms / 1000.0, 3)))
+
+        return segments
+
+    def _align_text_to_chunks(
+        self, full_text: str, chunks: list[tuple[float, float]]
+    ) -> list[Segment]:
+        """Align recognized text to audio chunks by sentence splitting.
+
+        Strategy:
+        - Split full_text into sentences at sentence-ending punctuation
+        - If sentence count == chunk count: direct 1:1 mapping
+        - If sentence count > chunk count: assign multiple sentences per chunk
+          proportionally by estimated reading time
+        - If sentence count < chunk count: merge adjacent chunks to match sentences
+        """
+        # Split text into sentences
+        sentences = self._split_sentences(full_text)
+
+        if not sentences:
+            # Fallback: assign all text to first chunk
+            if chunks:
+                return [Segment(idx=0, start=chunks[0][0], end=chunks[0][1],
+                                text_en=full_text)]
+            return []
+
+        if not chunks:
+            return []
+
+        # If roughly equal, do 1:1 mapping
+        if len(sentences) == len(chunks):
+            return [
+                Segment(idx=i, start=chunks[i][0], end=chunks[i][1], text_en=sentences[i])
+                for i in range(len(sentences))
+            ]
+
+        # Otherwise, distribute text proportionally to chunk durations
+        segments = self._distribute_text(sentences, chunks)
+        return segments
+
+    def _distribute_text(
+        self, sentences: list[str], chunks: list[tuple[float, float]]
+    ) -> list[Segment]:
+        """Distribute sentences across chunks proportionally by chunk duration."""
+        total_duration = sum(end - start for start, end in chunks)
+        total_chars = sum(len(s) for s in sentences)
+
+        if total_duration <= 0 or total_chars == 0:
+            # Fallback: equal distribution
+            per_chunk = max(1, len(sentences) // len(chunks))
+            segments = []
+            sent_idx = 0
+            for i, (start, end) in enumerate(chunks):
+                count = per_chunk if i < len(chunks) - 1 else (len(sentences) - sent_idx)
+                count = max(1, count)
+                chunk_sentences = sentences[sent_idx:sent_idx + count]
+                segments.append(Segment(
+                    idx=i, start=start, end=end,
+                    text_en=" ".join(chunk_sentences),
+                ))
+                sent_idx += count
+            return segments
+
+        # Compute how many characters each chunk should get
+        result: list[Segment] = []
+        sent_idx = 0
+
+        for i, (start, end) in enumerate(chunks):
+            chunk_dur = end - start
+            # Proportional character budget for this chunk
+            char_budget = int(total_chars * (chunk_dur / total_duration))
+            # But ensure at least the proportional number of sentences
+            min_sents = max(1, round(len(sentences) * (chunk_dur / total_duration)))
+
+            # Collect sentences that fit the budget
+            chunk_text_parts: list[str] = []
+            used_chars = 0
+            count = 0
+            while sent_idx + count < len(sentences) and count < min_sents:
+                chunk_text_parts.append(sentences[sent_idx + count])
+                used_chars += len(sentences[sent_idx + count])
+                count += 1
+
+            # If we still have budget and more sentences, keep adding
+            while (sent_idx + count < len(sentences) and
+                   used_chars + len(sentences[sent_idx + count]) <= char_budget * 1.5):
+                chunk_text_parts.append(sentences[sent_idx + count])
+                used_chars += len(sentences[sent_idx + count])
+                count += 1
+
+            # If this is the last chunk, take all remaining sentences
+            if i == len(chunks) - 1:
+                remaining = sentences[sent_idx + count:]
+                if remaining:
+                    chunk_text_parts.extend(remaining)
+                    count += len(remaining)
+
+            result.append(Segment(
+                idx=i, start=start, end=end,
+                text_en=" ".join(chunk_text_parts),
+            ))
+            sent_idx += count
+
+        # Handle any remaining sentences (append to last segment)
+        if sent_idx < len(sentences):
+            remaining_text = " ".join(sentences[sent_idx:])
+            if result:
+                result[-1] = Segment(
+                    idx=result[-1].idx,
+                    start=result[-1].start,
+                    end=result[-1].end,
+                    text_en=result[-1].text_en + " " + remaining_text,
+                )
+
+        return result
+
+    @staticmethod
+    def _split_sentences(text: str) -> list[str]:
+        """Split text into sentences at sentence-ending punctuation."""
+        # Split on sentence-ending punctuation followed by whitespace
+        parts = re.split(r'(?<=[.!?])\s+', text.strip())
+        # Filter empty parts
+        sentences = [p.strip() for p in parts if p.strip()]
+        return sentences
 
     async def extract_reference_audio(
         self, audio_path: str, segments: list[Segment]
@@ -103,9 +288,6 @@ class ASRTranscriber:
         Returns:
             Tuple of (reference_audio_path, reference_text).
         """
-        import subprocess
-        from pathlib import Path
-
         if not segments:
             raise ValueError("No segments to extract reference from")
 
