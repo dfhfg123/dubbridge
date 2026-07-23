@@ -16,6 +16,7 @@ from pipeline.aligner import AudioAligner
 from pipeline.asr import ASRTranscriber
 from pipeline.composer import VideoComposer
 from pipeline.fetcher import VideoFetcher
+from pipeline.merger import merge_into_sentences
 from pipeline.tts import CosyVoiceTTS
 from pipeline.translator import DeepSeekTranslator
 
@@ -31,9 +32,9 @@ class PipelineOrchestrator:
         self.settings = settings
         self.fetcher = VideoFetcher(settings.output_dir)
         self.asr = ASRTranscriber(
-            api_key=settings.siliconflow_api_key,
-            base_url=settings.siliconflow_base_url,
-            model=settings.asr_model,
+            model_size=settings.whisper_model,
+            device=settings.whisper_device,
+            compute_type=settings.whisper_compute_type,
         )
         self.translator = DeepSeekTranslator(
             api_key=settings.siliconflow_api_key,
@@ -106,16 +107,10 @@ class PipelineOrchestrator:
                 if len(raw_segments) > 5:
                     logger.info("[%s]   ... and %d more segments", task_id, len(raw_segments) - 5)
 
-            # Stage 2b: Reference extraction (no merge — ASR segments are already right size)
+            # Stage 2b: Reference + Merge
             ref_path, ref_text = await self.asr.extract_reference_audio(audio_path, raw_segments)
             result.reference_audio_path = ref_path
-            segments = raw_segments
-
-            logger.info("[%s] Using %d ASR segments directly (no merge needed)", task_id, len(segments))
-            if segments:
-                avg_dur = sum(s.duration for s in segments) / len(segments)
-                max_dur = max(s.duration for s in segments)
-                logger.info("[%s] Segment stats: avg=%.1fs, max=%.1fs", task_id, avg_dur, max_dur)
+            segments = merge_into_sentences(raw_segments)
 
             # Stage 3: Translation (length-controlled)
             t0 = time.time()

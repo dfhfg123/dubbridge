@@ -102,6 +102,7 @@ class AudioAligner:
         self, segments: list[Segment], tts_durations: list[float]
     ) -> list[dict]:
         plans: list[dict] = []
+        n = len(segments)
 
         for i, seg in enumerate(segments):
             tts_dur = tts_durations[i]
@@ -112,9 +113,18 @@ class AudioAligner:
                               "effective_duration": slot_dur})
                 continue
 
-            if tts_dur <= slot_dur:
+            next_start = segments[i + 1].start if i + 1 < n else seg.end + 999
+            available_gap = max(0.0, next_start - seg.end)
+            diff = tts_dur - slot_dur
+
+            if diff <= 0:
                 plans.append({"action": "place", "final_duration": slot_dur,
                               "effective_duration": slot_dur})
+                continue
+
+            if diff <= available_gap:
+                plans.append({"action": "borrow", "final_duration": tts_dur,
+                              "effective_duration": tts_dur})
                 continue
 
             ratio = slot_dur / tts_dur
@@ -123,14 +133,19 @@ class AudioAligner:
                               "final_duration": slot_dur,
                               "effective_duration": slot_dur})
             else:
-                plans.append({"action": "stretch", "ratio": SAFE_RATIO_MIN,
-                              "final_duration": slot_dur,
-                              "effective_duration": slot_dur})
+                borrow = min(available_gap, (tts_dur - slot_dur) * 0.5)
+                effective = slot_dur + borrow
+                ratio = effective / tts_dur
+                ratio = max(SAFE_RATIO_MIN, min(SAFE_RATIO_MAX, ratio))
+                plans.append({"action": "stretch", "ratio": ratio,
+                              "final_duration": effective,
+                              "effective_duration": effective})
 
         place_count = sum(1 for p in plans if p["action"] == "place")
+        borrow_count = sum(1 for p in plans if p["action"] == "borrow")
         stretch_count = sum(1 for p in plans if p["action"] == "stretch")
-        logger.info("Plan: %d place, %d stretch (no borrow)",
-                     place_count, stretch_count)
+        logger.info("Plan: %d place, %d borrow, %d stretch",
+                     place_count, borrow_count, stretch_count)
         return plans
 
     def _to_float_samples(self, audio: AudioSegment) -> np.ndarray:

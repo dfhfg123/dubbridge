@@ -55,7 +55,7 @@ class CosyVoiceTTS:
         logger.info("Voice clone reference set: %.50s...", reference_text)
 
     def compute_global_speed(self, segments: list[Segment]) -> float:
-        """Compute speed factor, clamped to reasonable range to prevent fast speech."""
+        """Compute a single uniform speed factor across all segments."""
         total_natural = 0.0
         total_slots = 0.0
         for seg in segments:
@@ -67,11 +67,10 @@ class CosyVoiceTTS:
         if total_slots < 0.1 or total_natural < 0.1:
             self._global_speed = 1.0
         else:
-            raw_speed = total_natural / total_slots
-            self._global_speed = max(0.8, min(1.3, raw_speed))
+            self._global_speed = max(0.5, min(2.0, total_natural / total_slots))
 
-        logger.info("Global speed factor: %.3f (natural=%.1fs, slots=%.1fs, raw=%.3f)",
-                     self._global_speed, total_natural, total_slots, raw_speed)
+        logger.info("Global speed factor: %.3f (natural=%.1fs, slots=%.1fs)",
+                     self._global_speed, total_natural, total_slots)
         return self._global_speed
 
     async def synthesize(

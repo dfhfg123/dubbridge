@@ -15,6 +15,8 @@ COPY --chown=user . .
 
 RUN mkdir -p /app/outputs && chown user:user /app/outputs
 
+RUN mkdir -p /home/user/.cache && chown user:user /home/user/.cache
+
 USER user
 
 EXPOSE 7860
