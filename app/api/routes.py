@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from app.api.schemas import (
     CreateTaskRequest,
@@ -61,6 +61,19 @@ async def get_task(task_id: str):
         created_at=record.created_at,
         updated_at=record.updated_at,
     )
+
+
+@router.get("/tasks/{task_id}/debug")
+async def debug_task(task_id: str):
+    """Return detailed segment info for debugging."""
+    import json
+    settings = get_settings()
+    task_dir = settings.output_dir / task_id
+    srt_path = task_dir / "subtitles.srt"
+    if srt_path.exists():
+        srt_content = srt_path.read_text(encoding="utf-8")
+        return JSONResponse({"task_id": task_id, "srt": srt_content[:5000]})
+    return JSONResponse({"task_id": task_id, "error": "No SRT found"})
 
 
 @router.get("/tasks/{task_id}/download/{file_type}")
